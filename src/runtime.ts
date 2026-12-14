@@ -6,8 +6,9 @@ import { randomUUID } from 'node:crypto';
 import type { OptionalService } from 'whalelife';
 import { publicConfig, object } from './config.ts';
 import { SurfError, safeError } from './errors.ts';
+import { selectAddress } from './network.ts';
 import { parsePage, parseBing, parseDuckDuckGo, parseBrave } from './content.ts';
-import type { PublicFetcher, SurfConfig, SurfService, SurfStatus, OperationResult, ParsedPage,
+import type { AddressSelection, PublicFetcher, SurfConfig, SurfService, SurfStatus, OperationResult, ParsedPage,
   SearchData, PageData, ImageData, GalleryImageData, SearchInput, ReadInput, ImageInput, CallOptions, VisionService, GalleryService } from './types.ts';
 
 type StoredPage = ParsedPage & { sessionId: string; url: string; expires: number };
@@ -73,6 +74,10 @@ export class SurfRuntime implements SurfService {
       searchProvider: this.config.searchProvider, activeRequests: this.active };
   }
   settings() { return publicConfig(this.config); }
+  selectAddress(input: AddressSelection) {
+    if (this.stopped || this.signal.aborted) return null;
+    return selectAddress(input, this.configValid && this.config.fakeIpCompatibility);
+  }
   private visionAvailable() { return !this.stopped && !this.signal.aborted && Boolean(this.vision && !this.vision.signal.aborted); }
   private galleryAvailable() { return !this.stopped && !this.signal.aborted && Boolean(this.gallery && !this.gallery.signal.aborted); }
   private async execute<T>(sessionId: unknown, options: CallOptions | undefined, task: (session: string, signal: AbortSignal) => Promise<T>): Promise<OperationResult<T>> {

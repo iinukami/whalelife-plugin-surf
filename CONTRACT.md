@@ -1,6 +1,6 @@
 # surf 服务契约
 
-服务版本 **1.0.0**，插件版本 **0.1.1**。公开类型为 `src/types.ts`，也由包入口导出。父插件单独可搜索/读公开网页，平台子插件不属于本版产物。本版兼容新增 `prepareCollection`、状态 `gallery` 与页面结果 `collectionToolAvailable`，旧方法和视觉返回语义保留。
+服务版本 **1.0.0**，插件版本 **0.1.2**。公开类型为 `src/types.ts`，也由包入口导出。父插件单独可搜索/读公开网页，平台子插件不属于本版产物。本版兼容新增 `selectAddress` 与公开设置 `fakeIpCompatibility`，原有接口保持可用。
 
 ## 消费方式
 
@@ -10,6 +10,7 @@
 | --- | --- | --- |
 | `status()` | 无 | 服务版本、ready、vision、gallery、配置有效性、搜索来源、当前请求数 |
 | `settings()` | 无 | 当前实例使用的 PublicConfig，不含 Key、代理地址或凭据 |
+| `selectAddress(input)` | `{hostname,addresses:[{address,family}]}` | 检查当前跳的主机及全部 DNS 结果，返回选中的 `{address,family}` 或拒绝时的 `null` |
 | `search(input, options?)` | `{sessionId, query, limit?}` | `OperationResult<SearchData>`，标题/链接/摘要，仅外部资料 |
 | `read(input, options?)` | `{sessionId, url}` 或 `{sessionId,pageRef,offset?}` | `OperationResult<PageData>`，正文片段、链接、图片索引、下一段偏移、是否截断 |
 | `image(input, options?)` | `{sessionId,pageRef,imageIndex}` | `OperationResult<ImageData>`，`offered`、mediaRef、过期时间、后续 vision_view |
@@ -33,7 +34,11 @@
 
 ## 资源、失败与配置
 
-仅匿名 GET，默认无 Cookie/Authorization，不读取浏览器资料。仅配置选择 Brave 时对固定 HTTPS 官方端点传 Key，禁止携带该 Key 跟随重定向。固定公开 IP 建立连接；代理 CONNECT 同样使用已校验 IP，TLS 校验原始目标主机。压缩前后限量、最多 5 次跳转、限时、取消、插件停用均有明确结果。请求失败不自动重试、不切换付费源、不冒充零条搜索结果。
+仅匿名 GET，默认无 Cookie/Authorization，不读取浏览器资料。仅配置选择 Brave 时对固定 HTTPS 官方端点传 Key，禁止携带该 Key 跟随重定向。固定校验通过的 IP 建立连接；代理 CONNECT 同样使用已校验 IP，TLS 校验原始目标主机。压缩前后限量、最多 5 次跳转、限时、取消、插件停用均有明确结果。请求失败不自动重试、不切换付费源、不冒充零条搜索结果。
+
+`selectAddress` 是可信插件后端同步方法，不执行 DNS 或 HTTP 请求，也不注册为模型工具。调用方每次跳转都提交规范化的主机名和本次完整的解析结果（1–64 条，family 为数字 4 或 6），只连接返回的地址，HTTP 主机名和 TLS 证书校验仍以原始目标为准。不得传入完整 URL、Cookie、请求头、请求体或账号信息。旧版本可能没有此方法，消费者应检查方法是否存在。
+
+`fakeIpCompatibility` 是默认关闭的布尔设置。开启后只为域名解析结果中的 `198.18.0.0/15` 与 `2001:2::/48` 增加例外。优先真实公网地址，同类优先 IPv4。直接填写虚拟 IP 仍会被拒绝。任何其他受限地址或无效记录都会拒绝整组结果。代理负责最终映射和目的地限制，插件无法验证映射后的真实 IP。
 
 配置保存不改在途实例，重载后生效。子插件通过公共方法共享父级能力；父级停止由宿主停止依赖它的子级，但某次搜索失败不令父级或所有子级失败。插件不另起后台调度，不自动追踪用户、网站或计划。
 

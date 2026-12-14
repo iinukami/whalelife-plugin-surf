@@ -8,7 +8,7 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import { connect, type Socket } from 'node:net';
 import tls from 'node:tls';
 import { gzipSync, deflateSync, brotliCompressSync } from 'node:zlib';
-import { createPublicFetcher, parsePublicUrl, type NetworkDependencies } from '../src/network.ts';
+import { createPublicFetcher, parsePublicUrl, selectAddress, type NetworkDependencies } from '../src/network.ts';
 import { SurfError } from '../src/errors.ts';
 import type { FetchOptions, PublicFetcher } from '../src/types.ts';
 
@@ -34,7 +34,7 @@ function localFetcher(t: TestContext, port: number, hooks: {
   lookup?: NonNullable<NetworkDependencies['lookup']>;
   pinned?: (address: string) => void;
   requested?: (url: URL) => void;
-} = {}): PublicFetcher {
+} = {}, fakeIpCompatibility = false): PublicFetcher {
   const fetcher = createPublicFetcher({
     lookup: hooks.lookup ?? (async () => [{ address: PUBLIC, family: 4 }]),
     request(url, requestOptions, callback) {
@@ -60,7 +60,7 @@ function localFetcher(t: TestContext, port: number, hooks: {
         },
       }, callback);
     },
-  });
+  }, fakeIpCompatibility);
   t.after(() => fetcher.dispose());
   return fetcher;
 }
@@ -383,4 +383,191 @@ test('invalid options and raw DNS/transport errors produce fixed safe failures',
   }
   await assert.rejects(fetcher.get('http://public.example.org/', options), error => code('network_error')(error) && !String(error).includes('synthetic'));
   fetcher.dispose();
+});
+
+test('Fake-IP exceptions require opt-in and cover only the IPv4 /15 and IPv6 /48 ranges', () => {
+  for (const address of ['198.18.0.0', '198.18.0.1', '198.19.255.255', '2001:2::', '2001:2::1', '2001:2:0:ffff:ffff:ffff:ffff:ffff']) {
+    const entry = { address, family: address.includes(':') ? 6 : 4 };
+    const input = { hostname: 'public.example.org', addresses: [entry] };
+    assert.equal(selectAddress(input), null, address);
+    assert.equal(selectAddress(input, false), null, address);
+    assert.deepEqual(selectAddress(input, true), entry, address);
+  }
+  // Adjacent ordinary IPv4 allocations remain ordinary public answers, without needing opt-in.
+  for (const address of ['198.17.255.255', '198.20.0.0']) {
+    const entry = { address, family: 4 };
+    assert.deepEqual(selectAddress({ hostname: 'public.example.org', addresses: [entry] }), entry);
+  }
+});
+
+test('address selection prefers real public IPv4 then IPv6, with fake IPv4 as the last-family preference', () => {
+  const public4 = { address: PUBLIC, family: 4 }, public6 = { address: '2606:4700:4700::1111', family: 6 };
+  const fake4 = { address: '198.18.1.1', family: 4 }, fake6 = { address: '2001:2::1', family: 6 };
+  for (const [addresses, expected] of [
+    [[fake6, fake4, public6, public4], public4], [[fake4, public6], public6],
+    [[public6, public4], public4], [[fake6, fake4], fake4], [[fake6], fake6],
+  ] as const) {
+    assert.deepEqual(selectAddress({ hostname: 'public.example.org', addresses: [...addresses] }, true), expected);
+  }
+  assert.equal(selectAddress({ hostname: 'public.example.org', addresses: [public4, fake4] }), null);
+});
+
+test('Fake-IP opt-in never accepts another prohibited answer, invalid family, mapped IP or local hostname', () => {
+  const fake = { address: '198.18.1.1', family: 4 };
+  const invalid = [
+    { address: '127.0.0.1', family: 4 }, { address: '10.0.0.1', family: 4 }, { address: '169.254.169.254', family: 4 },
+    { address: '100.64.0.1', family: 4 }, { address: '0.0.0.0', family: 4 }, { address: '224.0.0.1', family: 4 },
+    { address: '192.0.2.1', family: 4 }, { address: '::1', family: 6 }, { address: 'fc00::1', family: 6 },
+    { address: 'fe80::1', family: 6 }, { address: 'ff02::1', family: 6 }, { address: '2001:db8::1', family: 6 },
+    { address: '3fff::1', family: 6 }, { address: '::ffff:198.18.1.1', family: 6 }, { address: '::ffff:8.8.8.8', family: 6 },
+    { address: '64:ff9b::c612:101', family: 6 }, { address: 'not-an-ip', family: 4 },
+    { address: '198.18.1.1', family: 6 }, { address: '2001:2::1', family: 4 }, { address: PUBLIC, family: 0 },
+  ];
+  for (const address of invalid) for (const addresses of [[fake, address], [address, fake, { address: PUBLIC, family: 4 }]]) {
+    assert.equal(selectAddress({ hostname: 'public.example.org', addresses }, true), null, JSON.stringify(address));
+  }
+  for (const hostname of ['localhost', 'service.local', 'service.local.', 'metadata.google.internal', 'printer', 'machine.home.arpa',
+    'service.lan', 'service.onion', 'bad..example.org', '-bad.example.org', '198.18.1.1', '2001:2::1', '[2001:2::1]']) {
+    assert.equal(selectAddress({ hostname, addresses: [fake] }, true), null, hostname);
+  }
+  assert.equal(selectAddress({ hostname: 'public.example.org', addresses: [] }, true), null);
+  assert.equal(selectAddress({ hostname: 'public.example.org', addresses: Array.from({ length: 65 }, () => fake) }, true), null);
+});
+
+test('Fake-IP is fixed per fetcher, pins one DNS answer, and retains the original HTTP URL and Host', async t => {
+  const hosts: (string | undefined)[] = [], pinned: string[] = [];
+  const origin = await server(t, (req, res) => { hosts.push(req.headers.host); assert.equal(req.url, '/path?q=synthetic'); res.end('compatible'); });
+  let lookups = 0;
+  const strict = localFetcher(t, origin.port, { lookup: async () => [{ address: '198.18.1.1', family: 4 }] });
+  // An individual call cannot enable a mode that the trusted instance configuration did not enable.
+  const injected = { ...options, fakeIpCompatibility: true };
+  await assert.rejects(strict.get('http://public.example.org/path?q=synthetic', injected), code('unsafe_url'));
+  assert.equal(hosts.length, 0);
+  for (const address of ['198.18.1.1', '2001:2::1']) {
+    let resolutions = 0;
+    const fetcher = localFetcher(t, origin.port, {
+      lookup: async () => { lookups++; return [{ address: ++resolutions === 1 ? address : '127.0.0.1', family: address.includes(':') ? 6 : 4 }]; },
+      pinned: value => pinned.push(value),
+      requested: url => assert.equal(url.href, 'http://public.example.org/path?q=synthetic'),
+    }, true);
+    const result = await fetcher.get('http://public.example.org/path?q=synthetic', { ...options, ...{ fakeIpCompatibility: false } });
+    assert.equal(result.body.toString(), 'compatible'); assert.equal(result.url, 'http://public.example.org/path?q=synthetic');
+    assert.equal(resolutions, 1);
+  }
+  assert.equal(lookups, 2); assert.deepEqual(pinned, ['198.18.1.1', '2001:2::1']);
+  assert.deepEqual(hosts, ['public.example.org', 'public.example.org']);
+});
+
+test('literal Fake-IP and local URLs stay denied before DNS or transport even with compatibility enabled', async t => {
+  let resolutions = 0, requests = 0;
+  const fetcher = createPublicFetcher({
+    lookup: async () => { resolutions++; return [{ address: '198.18.1.1', family: 4 }]; },
+    request() { requests++; throw Error('must not connect'); },
+  }, true);
+  t.after(() => fetcher.dispose());
+  for (const url of ['http://198.18.0.1/', 'https://198.19.255.255/', 'http://0xc6120001/',
+    `http://${198 * 2 ** 24 + 18 * 2 ** 16 + 1}/`, 'https://[2001:2::1]/',
+    'http://[::ffff:198.18.0.1]/', 'http://localhost/', 'http://service.local./']) {
+    assert.throws(() => parsePublicUrl(url), code('unsafe_url'));
+    await assert.rejects(fetcher.get(url, options), code('unsafe_url'));
+  }
+  assert.equal(resolutions, 0); assert.equal(requests, 0);
+});
+
+test('redirect hops independently validate Fake-IP, reject rebinding and never forward API credentials', async t => {
+  const cases = [
+    { name: 'default-rejects-fake-hop', enabled: false, first: PUBLIC, next: '198.18.1.1', location: 'http://next.example.org/finish', success: false },
+    { name: 'enabled-public-to-fake', enabled: true, first: PUBLIC, next: '198.18.1.1', location: 'http://next.example.org/finish', success: true },
+    { name: 'fake-to-private-rebind', enabled: true, first: '198.18.1.1', next: '127.0.0.1', location: '/finish', success: false },
+    { name: 'fake-to-literal-fake', enabled: true, first: '198.18.1.1', next: PUBLIC, location: 'http://198.18.1.2/finish', success: false },
+    { name: 'fake-to-local-host', enabled: true, first: '198.18.1.1', next: PUBLIC, location: 'http://service.local/finish', success: false },
+  ];
+  for (const scenario of cases) await t.test(scenario.name, async sub => {
+    let resolutions = 0;
+    const received: (string | string[] | undefined)[] = [], pinned: string[] = [];
+    const origin = await server(sub, (req, res) => {
+      received.push(req.headers['x-subscription-token']);
+      if (req.url === '/start') { res.writeHead(302, { Location: scenario.location }); res.end(); } else res.end('redirected');
+    });
+    const fetcher = localFetcher(sub, origin.port, {
+      lookup: async () => [{ address: ++resolutions === 1 ? scenario.first : scenario.next, family: 4 }],
+      pinned: value => pinned.push(value),
+    }, scenario.enabled);
+    const pending = fetcher.get('http://public.example.org/start', { ...options, headers: { 'X-Subscription-Token': 'synthetic-api-token' } });
+    if (scenario.success) {
+      assert.equal((await pending).body.toString(), 'redirected');
+      assert.deepEqual(received, ['synthetic-api-token', undefined]); assert.deepEqual(pinned, [PUBLIC, '198.18.1.1']);
+    } else { await assert.rejects(pending, code('unsafe_url')); assert.equal(received.length, 1); assert.equal(pinned.length, 1); }
+    assert.equal(resolutions, scenario.name === 'fake-to-literal-fake' || scenario.name === 'fake-to-local-host' ? 1 : 2);
+  });
+});
+
+test('Fake-IP CONNECT uses pinned IPv4 or bracketed IPv6 and keeps the origin Host', async t => {
+  const targets: string[] = [], hosts: (string | undefined)[] = [];
+  const origin = await server(t, (req, res) => { hosts.push(req.headers.host); assert.equal(req.headers['proxy-authorization'], undefined); res.end('tunneled'); });
+  const proxy = await server(t, (_req, res) => { res.writeHead(405); res.end(); });
+  const upstream = new Set<Socket>(); t.after(() => { for (const socket of upstream) socket.destroy(); });
+  proxy.instance.on('connect', (req, client) => {
+    targets.push(req.url ?? '');
+    assert.equal(req.headers.host, req.url);
+    const target = connect(origin.port, '127.0.0.1', () => { client.write('HTTP/1.1 200 Connection Established\r\n\r\n'); client.pipe(target); target.pipe(client); });
+    upstream.add(target); target.on('close', () => upstream.delete(target)); target.on('error', () => client.destroy());
+    client.on('error', () => target.destroy()); client.on('close', () => target.destroy());
+  });
+  let resolutions = 0;
+  const lookup: NonNullable<NetworkDependencies['lookup']> = async host => {
+    resolutions++;
+    return host.startsWith('v6') ? [{ address: '2001:2::1', family: 6 }]
+      : host.startsWith('mixed') ? [{ address: '198.18.1.1', family: 4 }, { address: '10.0.0.1', family: 4 }]
+        : [{ address: '198.18.1.1', family: 4 }];
+  };
+  const compatible = createPublicFetcher({ lookup }, true), strict = createPublicFetcher({ lookup });
+  t.after(() => { compatible.dispose(); strict.dispose(); });
+  const opts = { ...options, proxyUrl: `http://127.0.0.1:${proxy.port}` };
+  for (const host of ['v4.example.org', 'v6.example.org']) assert.equal((await compatible.get(`http://${host}/`, opts)).body.toString(), 'tunneled');
+  assert.deepEqual(targets, ['198.18.1.1:80', '[2001:2::1]:80']); assert.deepEqual(hosts, ['v4.example.org', 'v6.example.org']);
+  assert.equal(resolutions, 2);
+  await assert.rejects(strict.get('http://v4.example.org/', opts), code('unsafe_url'));
+  await assert.rejects(compatible.get('http://mixed.example.org/', opts), code('unsafe_url'));
+  await assert.rejects(compatible.get('http://198.18.1.1/', opts), code('unsafe_url'));
+  assert.equal(targets.length, 2);
+});
+
+test('Fake-IP HTTPS retains the original URL and TLS hostname, with normal certificate checks', async t => {
+  const proxy = await server(t, (_req, res) => res.end());
+  const targets: string[] = [];
+  proxy.instance.on('connect', (req, socket) => { targets.push(req.url ?? ''); socket.write('HTTP/1.1 200 Connection Established\r\n\r\n'); });
+  const direct: { url: string; parameters: Parameters<NonNullable<NetworkDependencies['request']>>[1]; pinned?: unknown; error?: Error | null }[] = [];
+  const tunneled: tls.ConnectionOptions[] = [];
+  const directFetcher = createPublicFetcher({
+    lookup: async () => [{ address: '198.18.1.1', family: 4 }],
+    request(url, requestOptions) {
+      const captured: (typeof direct)[number] = { url: url.href, parameters: requestOptions }; direct.push(captured);
+      requestOptions.lookup?.(url.hostname, { all: true }, (error, address) => { captured.error = error; captured.pinned = address; });
+      throw Error('synthetic failure after checking direct HTTPS destination');
+    },
+  }, true);
+  const proxiedFetcher = createPublicFetcher({
+    lookup: async () => [{ address: '2001:2::1', family: 6 }],
+    tlsConnect: ((parameters: tls.ConnectionOptions) => {
+      tunneled.push(parameters);
+      throw Error('synthetic failure after checking tunneled TLS identity');
+    }) as typeof tls.connect,
+  }, true);
+  t.after(() => { directFetcher.dispose(); proxiedFetcher.dispose(); });
+  await assert.rejects(directFetcher.get('https://public.example.org/path?q=synthetic', options), code('network_error'));
+  await assert.rejects(proxiedFetcher.get('https://public.example.org/', { ...options, proxyUrl: `http://127.0.0.1:${proxy.port}` }), code('network_error'));
+  // Assert outside the deliberately failed transport so network_error normalization cannot swallow an assertion failure.
+  assert.equal(direct.length, 1); assert.equal(direct[0].url, 'https://public.example.org/path?q=synthetic');
+  assert.equal(direct[0].parameters.rejectUnauthorized, true);
+  assert.ok(direct[0].parameters.servername === undefined || direct[0].parameters.servername === 'public.example.org');
+  assert.ifError(direct[0].error); assert.deepEqual(direct[0].pinned, [{ address: '198.18.1.1', family: 4 }]);
+  assert.equal(tunneled.length, 1); assert.deepEqual(targets, ['[2001:2::1]:443']);
+  const parameters = tunneled[0];
+  assert.equal(parameters.servername, 'public.example.org'); assert.equal(parameters.rejectUnauthorized, true);
+  assert(parameters.checkServerIdentity);
+  const valid = { subjectaltname: 'DNS:public.example.org' } as tls.PeerCertificate;
+  const invalid = { subjectaltname: 'DNS:proxy.example.org' } as tls.PeerCertificate;
+  assert.equal(parameters.checkServerIdentity('2001:2::1', valid), undefined);
+  assert(parameters.checkServerIdentity('public.example.org', invalid) instanceof Error);
 });

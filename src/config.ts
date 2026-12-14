@@ -5,7 +5,7 @@
 import { SurfError } from './errors.ts';
 import type { PublicConfig, SurfConfig } from './types.ts';
 export const defaults: SurfConfig = {
-  searchProvider: 'bing', braveApiKey: '', proxyUrl: '', timeoutMs: 20_000,
+  searchProvider: 'bing', braveApiKey: '', proxyUrl: '', fakeIpCompatibility: false, timeoutMs: 20_000,
   maxPageBytes: 2 * 1024 * 1024, maxImageBytes: 8 * 1024 * 1024,
   maxTextChars: 60_000, resultsLimit: 5, referenceTtlSeconds: 600, concurrency: 3,
 };
@@ -22,6 +22,10 @@ export function parseConfig(value: unknown): SurfConfig {
   try {
     const input = object(value), result = { ...defaults };
     if (Object.keys(input).some(key => !Object.hasOwn(defaults, key))) throw new SurfError('config_invalid');
+    if (Object.hasOwn(input, 'fakeIpCompatibility')) {
+      if (typeof input.fakeIpCompatibility !== 'boolean') throw new SurfError('config_invalid');
+      result.fakeIpCompatibility = input.fakeIpCompatibility;
+    }
     if (input.searchProvider !== undefined) {
       if (input.searchProvider !== 'bing' && input.searchProvider !== 'duckduckgo' && input.searchProvider !== 'brave') throw new SurfError('config_invalid');
       result.searchProvider = input.searchProvider;

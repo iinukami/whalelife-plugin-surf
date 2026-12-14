@@ -6,6 +6,7 @@ export interface SurfConfig {
   searchProvider: 'bing' | 'duckduckgo' | 'brave';
   braveApiKey: string;
   proxyUrl: string;
+  fakeIpCompatibility: boolean;
   timeoutMs: number;
   maxPageBytes: number;
   maxImageBytes: number;
@@ -37,6 +38,8 @@ export interface CallOptions { signal?: AbortSignal }
 export interface SearchInput { query: string; limit?: number }
 export interface ReadInput { url?: string; pageRef?: string; offset?: number }
 export interface ImageInput { pageRef: string; imageIndex: number }
+export interface NetworkAddress { address: string; family: number }
+export interface AddressSelection { hostname: string; addresses: NetworkAddress[] }
 export interface SurfStatus {
   version: '1.0.0'; ready: boolean; vision: boolean; gallery: boolean; configValid: boolean;
   searchProvider: SurfConfig['searchProvider']; activeRequests: number;
@@ -55,6 +58,7 @@ export interface GalleryImageData { mediaRef: string; expiresAt: string; nextToo
 export interface SurfService {
   status(): SurfStatus;
   settings(): PublicConfig;
+  selectAddress(input: AddressSelection): NetworkAddress | null;
   search(input: SearchInput & { sessionId: string }, options?: CallOptions): Promise<OperationResult<SearchData>>;
   read(input: ReadInput & { sessionId: string }, options?: CallOptions): Promise<OperationResult<PageData>>;
   image(input: ImageInput & { sessionId: string }, options?: CallOptions): Promise<OperationResult<ImageData>>;

@@ -14,6 +14,7 @@ import { temporaryDirectory, root } from './temporary-directory.ts';
 export const CURRENT_HOST = 'bfc7639e69358f2d981faf8a4554656d0dc70b12';
 // Add current-host coverage without moving the already verified 2026-11-07 baseline.
 export const HOST_20261109 = '38af5e72e466dd6da7f390e445cd1e6cc2f02a69';
+export const HOST_20261214 = '5e15be20b6a96e4fa78020ba06375053125a4c40';
 // RELEASING.md preserves this named compatibility tag; the old short hash is ambiguous.
 export const MINIMUM_HOST = 'refs/tags/213b52b';
 const MINIMUM_HOST_COMMIT = '7c8e3898b2bc7cb0b892eb0ab2feec0ca9c8aaf0';
@@ -26,7 +27,7 @@ export const SAVED_SECRET = 'SYNTHETIC_SURF_SAVED_API_KEY';
 export const GALLERY_ERROR = 'SYNTHETIC_GALLERY_ERROR_DO_NOT_PERSIST';
 export const IMAGE_BASE64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9XcAAAAASUVORK5CYII=';
 export const PAGE_URL = 'https://surf-fixture.example/article?private=' + ARG_SECRET;
-const host = resolve(root, '../whalelife');
+const host = resolve(process.env.WHALELIFE_HOST_SOURCE || resolve(root, '../whalelife'));
 
 export async function until(check: () => boolean | Promise<boolean>, label: string, milliseconds = 6000) {
   const deadline = Date.now() + milliseconds;
@@ -54,14 +55,18 @@ export async function hostFixture(t: TestContext, baseline = CURRENT_HOST) {
   const source = join(f.dir, 'host');
   await mkdir(source);
   const archive = join(f.dir, 'host.tar');
-  const revision = spawnSync('git', ['-C', host, 'rev-parse', '--verify', baseline + '^{commit}'],
+  const gitArgs = ['-c', 'safe.directory=' + host.replaceAll('\\', '/'), '-C', host];
+  const revision = spawnSync('git', [...gitArgs, 'rev-parse', '--verify', baseline + '^{commit}'],
     { encoding: 'utf8', windowsHide: true, timeout: 15000 });
   assert.equal(revision.status, 0, revision.stderr || revision.error?.message);
-  const expected = new Map([[MINIMUM_HOST, MINIMUM_HOST_COMMIT], [CURRENT_HOST, CURRENT_HOST], [HOST_20261109, HOST_20261109]]).get(baseline);
+  const expected = new Map([[MINIMUM_HOST, MINIMUM_HOST_COMMIT], [CURRENT_HOST, CURRENT_HOST],
+    [HOST_20261109, HOST_20261109], [HOST_20261214, HOST_20261214]]).get(baseline);
   assert.ok(expected, 'hostFixture requires an explicitly pinned host baseline');
   assert.equal(revision.stdout.trim(), expected,
     'a frozen host test baseline must not silently move');
-  const git = spawnSync('git', ['-C', host, 'archive', '--format=tar', '--output=' + archive, revision.stdout.trim(), 'core', 'package.json'],
+  // Current host modules read the public market registries while importing core.
+  const archivePaths = ['core', 'package.json', ...(baseline === HOST_20261214 ? ['market'] : [])];
+  const git = spawnSync('git', [...gitArgs, 'archive', '--format=tar', '--output=' + archive, revision.stdout.trim(), ...archivePaths],
     { encoding: 'utf8', windowsHide: true, timeout: 15000 });
   assert.equal(git.status, 0, git.stderr || git.error?.message);
   const tar = spawnSync('tar', ['-xf', archive, '-C', source], { encoding: 'utf8', windowsHide: true, timeout: 15000 });
@@ -71,7 +76,7 @@ export async function hostFixture(t: TestContext, baseline = CURRENT_HOST) {
   await mkdir(join(run, 'config'), { recursive: true });
   await mkdir(join(run, 'plugins'), { recursive: true });
   await writeFile(join(run, 'config/config.json'), JSON.stringify({
-    log: { level: 'info' }, web: { port: 0 },
+    log: { level: 'info' }, web: { port: 0, open_browser_on_start: false },
     plugin_runtime: { startupTimeoutMs: 8000, callTimeoutMs: 4000, heartbeatTimeoutMs: 2000, stopTimeoutMs: 800 },
     providers: [{ id: 'synthetic', name: 'Synthetic', protocol: 'openai-compatible', base_url: 'http://127.0.0.1:1/v1', api_key: 'synthetic-model-secret' }],
     models: [{ id: 'synthetic-chat', provider: 'synthetic', name: 'Synthetic', model: 'fixture', type: 'chat', enabled: true, context_window: 32000 }],
@@ -151,9 +156,15 @@ export async function apply(ctx) {
   return applyWithDependencies(ctx, {fetcher, now:()=>now});
 }`);
   const childDir = await plugin('surf/platform-fixture', `export function apply(ctx) {
-    const surf = ctx.get('surf'); let reads = 0;
-    ctx.provide('surf-child-test', { status() { return surf.status(); },
-      async read(input) { reads++; return surf.read(input); }, stats() { return {reads,pid:process.pid}; }
+    const surf = ctx.get('surf'); let reads = 0, selections = 0;
+    ctx.provide('surf-child-test', { status() { return surf.status(); }, settings() { return surf.settings(); },
+      selectAddress(input) {
+        selections++;
+        const selected = surf.selectAddress(input);
+        if (selected && typeof selected.then === 'function') throw Error('Address selection must remain synchronous across plugin processes');
+        return selected;
+      },
+      async read(input) { reads++; return surf.read(input); }, stats() { return {reads,selections,pid:process.pid}; }
     });
   }`, { depends: ['surf'] });
   await mkdir(join(childDir, 'data'));

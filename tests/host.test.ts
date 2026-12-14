@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { CURRENT_HOST, HOST_20261109, MINIMUM_HOST, RAW_PAGE, RAW_SEARCH, QUERY, ARG_SECRET, ERROR_SECRET,
+import { CURRENT_HOST, HOST_20261109, HOST_20261214, MINIMUM_HOST, RAW_PAGE, RAW_SEARCH, QUERY, ARG_SECRET, ERROR_SECRET,
   SAVED_SECRET, GALLERY_ERROR, IMAGE_BASE64, PAGE_URL, hostFixture, installVision, installGallery, until, diskText } from './host-fixture.ts';
 
 const deadline = { timeout: 35000 };
@@ -15,7 +15,7 @@ const toolCall = (name: string, args: unknown = {}) => ({ id: 'synthetic-' + nam
 const childService = (f: Awaited<ReturnType<typeof hostFixture>>) =>
   f.app.runtime.records.get('surf/platform-fixture').local.get('surf-child-test');
 
-for (const baseline of [CURRENT_HOST, HOST_20261109, MINIMUM_HOST]) {
+for (const baseline of [CURRENT_HOST, HOST_20261109, HOST_20261214, MINIMUM_HOST]) {
   test(`real loadPath on ${baseline}: status, authenticated settings and explicit compatibility boundary`, deadline, async t => {
     const f = await hostFixture(t, baseline), current = baseline !== MINIMUM_HOST;
     const record = f.app.runtime.records.get('surf');
@@ -47,6 +47,7 @@ for (const baseline of [CURRENT_HOST, HOST_20261109, MINIMUM_HOST]) {
     const state: any = await response.json();
     assert.equal(state.status.ready, current);
     assert.equal(state.config.searchProvider, 'bing');
+    assert.equal(state.config.fakeIpCompatibility, false, 'an existing unconfigured installation remains strict');
     assert.equal(state.config.hasBraveApiKey, false);
     assert.equal(state.config.hasProxy, false);
     assert.equal(Object.hasOwn(state.config, 'braveApiKey'), false);
@@ -103,6 +104,115 @@ for (const baseline of [CURRENT_HOST, HOST_20261109, MINIMUM_HOST]) {
     }
     assert.equal(f.requests.length, 0, 'status and settings cannot invoke a model');
     await f.assertPrivate();
+  });
+}
+
+for (const baseline of [MINIMUM_HOST, CURRENT_HOST, HOST_20261214]) {
+  test(`shared Fake-IP policy on ${baseline}: synchronous child calls and explicit reload boundaries`, deadline, async t => {
+    const f = await hostFixture(t, baseline);
+    const publicV4 = { address: '93.184.216.34', family: 4 };
+    const publicV6 = { address: '2606:4700:4700::1111', family: 6 };
+    const fakeV4 = { address: '198.18.0.26', family: 4 };
+    const fakeV6 = { address: '2001:2::19', family: 6 };
+    const hostname = 'synthetic-dns.example.org';
+    const input = (addresses: { address: string; family: number }[], name = hostname) => ({ hostname: name, addresses });
+    const selected = (addresses: { address: string; family: number }[], name = hostname) =>
+      childService(f).selectAddress(input(addresses, name));
+    const parentPid = f.app.runtime.records.get('surf').execution.pid;
+    const childPid = (await childService(f).stats()).pid;
+    assert.notEqual(parentPid, process.pid);
+    assert.notEqual(childPid, process.pid);
+    assert.notEqual(childPid, parentPid, 'the child must call the parent service across real plugin processes');
+
+    const checkPolicy = async (compatible: boolean) => {
+      assert.deepEqual(await selected([publicV4]), publicV4);
+      assert.deepEqual(await selected([publicV6]), publicV6);
+      for (const address of [fakeV4, fakeV6]) {
+        const expected = compatible ? address : null;
+        assert.deepEqual(await selected([address]), expected);
+        assert.deepEqual(await f.service().selectAddress(input([address])), expected,
+          'the parent and its dependent child must apply the same active policy');
+        assert.equal(await selected([address], address.address), null,
+          'enabling compatibility cannot permit a literal Fake-IP target');
+      }
+      for (const address of [
+        { address: '127.0.0.1', family: 4 }, { address: '10.2.3.4', family: 4 },
+        { address: '169.254.1.2', family: 4 }, { address: '::1', family: 6 },
+        { address: 'fd00::1', family: 6 }, { address: 'fe80::1', family: 6 },
+      ]) {
+        assert.equal(await selected([address]), null);
+        assert.equal(await selected([publicV4, address]), null, 'a public record cannot hide a private DNS answer');
+      }
+      for (const name of ['localhost', 'router.local', 'node.internal', '127.0.0.1', '[2001:2::19]'])
+        assert.equal(await selected([fakeV4], name), null, 'compatibility still requires a valid public domain');
+      assert.equal((await f.service('surf-test-fixture').stats()).calls, 0,
+        'address selection only evaluates synthetic DNS answers and never fetches a page');
+    };
+
+    const state: any = await (await f.request('/plugins/surf/config')).json();
+    assert.equal(state.config.fakeIpCompatibility, false);
+    assert.equal(state.pendingReload, false);
+    assert.equal((await childService(f).settings()).fakeIpCompatibility, false);
+    await checkPolicy(false);
+    for (const invalid of ['true', 'false', 0, 1, null, {}, []]) {
+      const response = await f.request('/plugins/surf/config', {
+        revision: state.revision, config: { fakeIpCompatibility: invalid },
+      });
+      assert.equal(response.status, 400, 'only a JSON boolean may change the policy');
+      assert.equal((await response.json() as any).error.code, 'config_invalid');
+    }
+    const unchanged: any = await (await f.request('/plugins/surf/config')).json();
+    assert.equal(unchanged.revision, state.revision, 'rejected settings must not change the saved revision');
+    assert.deepEqual(unchanged.config, state.config);
+    assert.equal(unchanged.pendingReload, false);
+
+    const enabledResponse = await f.request('/plugins/surf/config', {
+      revision: state.revision, config: { fakeIpCompatibility: true },
+    });
+    assert.equal(enabledResponse.status, 200);
+    const enabled: any = await enabledResponse.json();
+    assert.equal(enabled.config.fakeIpCompatibility, true);
+    assert.equal(enabled.pendingReload, true);
+    assert.equal(enabled.config.timeoutMs, state.config.timeoutMs, 'saving the switch preserves other settings');
+    assert.equal(JSON.parse(await readFile(join(f.surf, 'data/config.json'), 'utf8')).fakeIpCompatibility, true);
+    assert.equal((await f.service().settings()).fakeIpCompatibility, false, 'saving does not change the running parent');
+    assert.equal((await childService(f).settings()).fakeIpCompatibility, false, 'the child observes the same active settings');
+    await checkPolicy(false);
+
+    await f.app.runtime.action('surf', 'reload');
+    assert.notEqual(f.app.runtime.records.get('surf').execution.pid, parentPid);
+    assert.notEqual((await childService(f).stats()).pid, childPid);
+    assert.equal((await childService(f).stats()).selections, 0, 'reload does not replay previous service calls');
+    const active: any = await (await f.request('/plugins/surf/config')).json();
+    assert.equal(active.pendingReload, false);
+    assert.equal((await childService(f).settings()).fakeIpCompatibility, true);
+    await checkPolicy(true);
+
+    const disabledResponse = await f.request('/plugins/surf/config', {
+      revision: active.revision, config: { fakeIpCompatibility: false },
+    });
+    assert.equal(disabledResponse.status, 200);
+    const disabled: any = await disabledResponse.json();
+    assert.equal(disabled.config.fakeIpCompatibility, false);
+    assert.equal(disabled.pendingReload, true);
+    assert.equal(JSON.parse(await readFile(join(f.surf, 'data/config.json'), 'utf8')).fakeIpCompatibility, false);
+    assert.equal((await childService(f).settings()).fakeIpCompatibility, true);
+    assert.deepEqual(await selected([fakeV4]), fakeV4, 'disabling also waits for the explicit reload');
+    await f.app.runtime.action('surf', 'reload');
+    assert.equal((await childService(f).settings()).fakeIpCompatibility, false);
+    assert.equal((await (await f.request('/plugins/surf/config')).json() as any).pendingReload, false);
+    await checkPolicy(false);
+
+    if (baseline !== MINIMUM_HOST) {
+      const read = await childService(f).read({ sessionId: f.sessionId, url: PAGE_URL });
+      assert.equal(read.status, 'ok', 'the existing child reading path remains usable after switching back');
+      await f.assertPrivate([read.data.pageRef]);
+    } else {
+      assert.equal((await childService(f).status()).ready, false, 'the new backend policy does not remove the old tool compatibility boundary');
+      assert.equal(f.names().includes('surf_read'), false);
+      await f.assertPrivate();
+    }
+    assert.equal(f.requests.length, 0, 'configuration and address checks cannot call a model');
   });
 }
 

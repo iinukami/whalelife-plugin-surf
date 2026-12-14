@@ -12,9 +12,8 @@ import { pipeline } from 'node:stream/promises';
 import { createBrotliDecompress, createGunzip, createInflate } from 'node:zlib';
 import ipaddr from 'ipaddr.js';
 import { SurfError } from './errors.ts';
-import type { FetchOptions, FetchResult, PublicFetcher } from './types.ts';
+import type { AddressSelection, FetchOptions, FetchResult, NetworkAddress as Address, PublicFetcher } from './types.ts';
 
-type Address = { address: string; family: number };
 type RequestFactory = (url: URL, options: RequestOptions, callback?: (response: IncomingMessage) => void) => ClientRequest;
 /** Trusted test seams only: never accepted through tools, service input or configuration. */
 export interface NetworkDependencies {
@@ -27,6 +26,8 @@ const nativeRequest: RequestFactory = (url, options, callback) =>
   (url.protocol === 'https:' ? https.request : http.request)(url, options, callback);
 const REDIRECTS = new Set([301, 302, 303, 307, 308]);
 const LOCAL_SUFFIXES = ['localhost', 'local', 'internal', 'lan', 'home', 'home.arpa', 'invalid', 'test', 'example', 'onion'];
+const FAKE_IPV4 = ipaddr.IPv4.parse('198.18.0.0');
+const FAKE_IPV6 = ipaddr.IPv6.parse('2001:2::');
 
 function publicAddress(address: string): boolean {
   if (!isIP(address)) return false;
@@ -45,6 +46,40 @@ function hostname(url: URL): string {
   return url.hostname.replace(/^\[|\]$/g, '').replace(/\.$/, '').toLowerCase();
 }
 
+function publicDomain(host: string): boolean {
+  return host.length <= 253 && host.includes('.') &&
+    !LOCAL_SUFFIXES.some(s => host === s || host.endsWith('.' + s)) &&
+    host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label)) &&
+    !/^(?:[0-9]+|0x[0-9a-f]+)$/.test(host.slice(host.lastIndexOf('.') + 1));
+}
+
+/** A single policy for the parent and trusted children. No DNS, URL credentials or network I/O here. */
+export function selectAddress(input: AddressSelection, fakeIpCompatibility = false): Address | null {
+  if (typeof input?.hostname !== 'string' || !Array.isArray(input.addresses) ||
+      !input.addresses.length || input.addresses.length > 64) return null;
+  const host = input.hostname.toLowerCase().replace(/\.$/, '');
+  const literal = isIP(host);
+  if (literal ? !publicAddress(host) : !publicDomain(host)) return null;
+  let selected: Address | null = null, best = Infinity;
+  for (const entry of input.addresses) {
+    if (typeof entry?.address !== 'string' || entry.address.includes('%') ||
+        ![4, 6].includes(entry.family) || isIP(entry.address) !== entry.family) return null;
+    const { address, family } = entry;
+    if (literal && (family !== literal || address.toLowerCase() !== host)) return null;
+    const real = publicAddress(address);
+    if (!real) {
+      // Only a trusted TUN resolver's synthetic DNS answers may use these two prefixes.
+      if (fakeIpCompatibility !== true || literal) return null;
+      const parsed = ipaddr.parse(address);
+      if (!(family === 4 ? parsed.match(FAKE_IPV4, 15) : parsed.match(FAKE_IPV6, 48))) return null;
+    }
+    // Reject the entire result on any invalid record, even after finding a usable one.
+    const rank = (real ? 0 : 2) + (family === 4 ? 0 : 1);
+    if (rank < best) { best = rank; selected = { address, family }; }
+  }
+  return selected;
+}
+
 /** Syntax and literal-address checks. Requests additionally validate and pin every DNS result. */
 export function parsePublicUrl(raw: string): URL {
   if (typeof raw !== 'string' || raw.length > 8192 || !/^https?:\/\//i.test(raw) || /[\s\x00-\x1f\x7f\\]/.test(raw)) {
@@ -56,15 +91,7 @@ export function parsePublicUrl(raw: string): URL {
     throw new SurfError('unsafe_url');
   }
   const host = hostname(url);
-  if (!host) throw new SurfError('unsafe_url');
-  if (isIP(host)) {
-    if (!publicAddress(host)) throw new SurfError('unsafe_url');
-  } else {
-    if (!host.includes('.') || host.length > 253 || LOCAL_SUFFIXES.some(s => host === s || host.endsWith(`.${s}`)) ||
-      !host.split('.').every(label => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))) {
-      throw new SurfError('unsafe_url');
-    }
-  }
+  if (isIP(host) ? !publicAddress(host) : !publicDomain(host)) throw new SurfError('unsafe_url');
   url.hash = '';
   return url;
 }
@@ -97,7 +124,7 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
 
 function requestHeaders(extra: Record<string, string> | undefined): Record<string, string> {
   const headers: Record<string, string> = {
-    'user-agent': 'WhaleLife-Surf/0.1.0 (public-page-reader)',
+    'user-agent': 'WhaleLife-Surf/0.1.2 (public-page-reader)',
     'accept': 'text/html, text/plain;q=0.9, */*;q=0.5',
     'accept-encoding': 'gzip, deflate, br',
   };
@@ -192,7 +219,7 @@ async function openTunnel(
 }
 
 /** Anonymous, bounded GET transport. No browser, cookie jar, retries or environment proxy discovery. */
-export function createPublicFetcher(dependencies: NetworkDependencies = {}): PublicFetcher {
+export function createPublicFetcher(dependencies: NetworkDependencies = {}, fakeIpCompatibility = false): PublicFetcher {
   const lookup = dependencies.lookup ?? (host => dnsLookup(host, { all: true, verbatim: true }));
   const request = dependencies.request ?? nativeRequest;
   const active = new Set<AbortController>();
@@ -203,8 +230,9 @@ export function createPublicFetcher(dependencies: NetworkDependencies = {}): Pub
     const family = isIP(host);
     const addresses = family ? [{ address: host, family }] : await abortable(lookup(host), signal);
     if (!addresses.length || addresses.length > 64) throw new SurfError('network_error');
-    if (addresses.some(a => !publicAddress(a.address) || isIP(a.address) !== a.family)) throw new SurfError('unsafe_url');
-    return addresses.find(a => a.family === 4) ?? addresses[0];
+    const address = selectAddress({ hostname: host, addresses }, fakeIpCompatibility);
+    if (!address) throw new SurfError('unsafe_url');
+    return address;
   }
 
   async function requestOnce(url: URL, address: Address, options: FetchOptions, headers: Record<string, string>, signal: AbortSignal): Promise<FetchResult> {

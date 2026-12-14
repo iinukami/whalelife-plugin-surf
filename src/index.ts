@@ -21,13 +21,14 @@ export async function applyWithDependencies(ctx: Context, dependencies: Dependen
   try { config = parseConfig(await ctx.config.read()); } catch { configValid = false; }
   if (ctx.signal.aborted) return;
   const transient = typeof ctx.tools.registerTransient === 'function';
-  const runtime = new SurfRuntime(config, dependencies.fetcher ?? createPublicFetcher(), {
+  const runtime = new SurfRuntime(config, dependencies.fetcher ?? createPublicFetcher({}, config.fakeIpCompatibility), {
     signal: ctx.signal, transient, configValid, now: dependencies.now,
   });
   let saving = Promise.resolve();
   ctx.effect(() => async () => { await runtime.dispose(); await saving.catch(() => {}); });
   const service: SurfService = {
     status: () => runtime.status(), settings: () => runtime.settings(),
+    selectAddress: input => runtime.selectAddress(input),
     search: (input, options) => runtime.search(input, options), read: (input, options) => runtime.read(input, options),
     image: (input, options) => runtime.image(input, options),
     prepareCollection: (input, options) => runtime.prepareCollection(input, options),
